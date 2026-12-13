@@ -4,19 +4,16 @@ import com.intellij.analysis.problemsView.toolWindow.ProblemNode
 import com.intellij.analysis.problemsView.toolWindow.ProblemsView
 import com.intellij.analysis.problemsView.toolWindow.ProblemsViewPanel
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.WriteIntentReadAction
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.util.Computable
 import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.editor.markup.RangeHighlighter
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Key
 import com.intellij.openapi.wm.ToolWindow
 import com.intellij.openapi.wm.ex.ToolWindowManagerListener
-import com.intellij.psi.PsiDocumentManager
-import com.intellij.psi.PsiManager
-import com.intellij.psi.xml.XmlAttribute
-import com.intellij.psi.xml.XmlAttributeValue
-import com.intellij.psi.xml.XmlToken
 import com.intellij.ui.content.ContentManagerEvent
 import com.intellij.ui.content.ContentManagerListener
 import java.awt.AWTEvent
@@ -171,36 +168,188 @@ object BpmnProblemsSelectionHook {
 
     private fun resolveElementId(project: Project, node: ProblemNode): String? {
         val file = node.file
-        val document = FileDocumentManager.getInstance().getDocument(file) ?: return null
-        // Prefer OpenFileDescriptor (public); ProblemNode.line/column are private Kotlin props.
-        val descriptor = node.descriptor
-        val line = descriptor.line
-        val column = descriptor.column
-        if (line < 0 || line >= document.lineCount) return null
-        val lineStart = document.getLineStartOffset(line)
-        val lineEnd = document.getLineEndOffset(line)
-        val offset = (lineStart + column.coerceAtLeast(0)).coerceIn(lineStart, lineEnd)
-        // commitDocument may need write access — keep it outside ReadAction.
-        PsiDocumentManager.getInstance(project).commitDocument(document)
-        return ApplicationManager.getApplication().runReadAction(Computable {
-            val psiFile = PsiManager.getInstance(project).findFile(file) ?: return@Computable null
-            val el = psiFile.findElementAt(offset) ?: return@Computable null
-            resolveIdAttribute(el)
+        // Tree selection runs from mousePressed on the EDT, which is not a read action.
+        // 2026.3 rejects getDocument and commitDocument outside a read / write-safe context.
+        // Read the document under WriteIntentReadAction and resolve `id` from the text,
+        // so an uncommitted buffer is current and we never call commitDocument here.
+        return WriteIntentReadAction.compute(Computable {
+            if (project.isDisposed) return@Computable null
+            val document = FileDocumentManager.getInstance().getDocument(file) ?: return@Computable null
+            // ProblemNode stores the line from when the row was built. After an
+            // unsaved edit that inserts lines above the problem, that stored line
+            // stays put (Forge row still shows :33 while XML inspections move to :34).
+            // The highlight range itself is a document marker and moves with the text.
+            val live = liveHighlightOffset(node)
+            val offset = if (live != null && live >= 0 && live <= document.textLength) {
+                live.coerceAtMost((document.textLength - 1).coerceAtLeast(0))
+            } else {
+                val descriptor = node.descriptor
+                val line = descriptor.line
+                val column = descriptor.column
+                if (line < 0 || line >= document.lineCount) return@Computable null
+                val lineStart = document.getLineStartOffset(line)
+                val lineEnd = document.getLineEndOffset(line)
+                (lineStart + column.coerceAtLeast(0)).coerceIn(lineStart, lineEnd)
+            }
+            findIdAtOffset(document.charsSequence, offset)
         })
     }
 
-    private fun resolveIdAttribute(el: com.intellij.psi.PsiElement): String? {
-        var cur: com.intellij.psi.PsiElement? = el
-        while (cur != null) {
-            when (cur) {
-                is XmlAttributeValue -> {
-                    val attr = cur.parent as? XmlAttribute
-                    if (attr?.localName == "id") return attr.value
-                }
-                is XmlAttribute -> if (cur.localName == "id") return cur.value
-                is XmlToken -> { /* keep walking */ }
+
+    /**
+     * Current document offset of the problem highlight, or null if this row is not
+     * backed by a range marker. Read through reflection because
+     * HighlightingProblem is an internal Problems View class, and the plugin is optional.
+     */
+    private fun liveHighlightOffset(node: ProblemNode): Int? {
+        val problem = node.problem ?: return null
+        val highlighter = invokeNoArg(problem, "getHighlighter") as? RangeHighlighter
+        if (highlighter != null && highlighter.isValid) {
+            val start = highlighter.startOffset
+            if (start >= 0) return start
+        }
+        val info = invokeNoArg(problem, "getInfo") ?: return null
+        val actual = invokeNoArg(info, "getActualStartOffset") as? Int
+        return actual?.takeIf { it >= 0 }
+    }
+
+    private fun invokeNoArg(target: Any, method: String): Any? {
+        return try {
+            target.javaClass.getMethod(method).invoke(target)
+        } catch (_: ReflectiveOperationException) {
+            null
+        } catch (_: RuntimeException) {
+            null
+        }
+    }
+
+    private data class XmlElem(val start: Int, var end: Int, val id: String?, val parent: Int)
+
+    /** Innermost element covering [offset], or its nearest ancestor that has an `id`. */
+    private fun findIdAtOffset(text: CharSequence, offset: Int): String? {
+        val elems = ArrayList<XmlElem>()
+        val stack = ArrayDeque<Int>()
+        var i = 0
+        val n = text.length
+        while (i < n) {
+            if (text[i] != '<') {
+                i++
+                continue
             }
-            cur = cur.parent
+            when {
+                startsWith(text, i, "<!--") -> {
+                    i = skipPast(text, i + 4, "-->")
+                    continue
+                }
+                startsWith(text, i, "<![CDATA[") -> {
+                    i = skipPast(text, i + 9, "]]>")
+                    continue
+                }
+                startsWith(text, i, "<?") -> {
+                    i = skipPast(text, i + 2, "?>")
+                    continue
+                }
+                startsWith(text, i, "<!") -> {
+                    i = skipPast(text, i + 2, ">")
+                    continue
+                }
+            }
+            if (i + 1 < n && text[i + 1] == '/') {
+                val end = findTagEnd(text, i)
+                if (stack.isNotEmpty()) {
+                    elems[stack.removeLast()].end = if (end < 0) n else end + 1
+                }
+                i = if (end < 0) n else end + 1
+                continue
+            }
+            val tagStart = i
+            val end = findTagEnd(text, i)
+            if (end < 0) break
+            val selfClosing = end > tagStart && text[end - 1] == '/'
+            val id = readIdAttribute(text, tagStart, end)
+            val parent = stack.lastOrNull() ?: -1
+            val idx = elems.size
+            elems.add(XmlElem(tagStart, if (selfClosing) end + 1 else n, id, parent))
+            if (!selfClosing) stack.addLast(idx)
+            i = end + 1
+        }
+        var best: XmlElem? = null
+        for (e in elems) {
+            if (offset >= e.start && offset < e.end) {
+                if (best == null || e.start >= best.start) best = e
+            }
+        }
+        var cur = best
+        while (cur != null) {
+            val id = cur.id
+            if (!id.isNullOrBlank()) return id
+            cur = if (cur.parent >= 0) elems[cur.parent] else null
+        }
+        return null
+    }
+
+    private fun startsWith(text: CharSequence, at: Int, token: String): Boolean {
+        if (at + token.length > text.length) return false
+        for (k in token.indices) if (text[at + k] != token[k]) return false
+        return true
+    }
+
+    private fun skipPast(text: CharSequence, from: Int, token: String): Int {
+        var i = from
+        while (i < text.length) {
+            if (startsWith(text, i, token)) return i + token.length
+            i++
+        }
+        return text.length
+    }
+
+    /** Index of the tag's closing `>`, ignoring `>` inside quotes. */
+    private fun findTagEnd(text: CharSequence, start: Int): Int {
+        var i = start + 1
+        var quote = 0.toChar()
+        while (i < text.length) {
+            val c = text[i]
+            if (quote != 0.toChar()) {
+                if (c == quote) quote = 0.toChar()
+            } else if (c == '"' || c == '\'') {
+                quote = c
+            } else if (c == '>') {
+                return i
+            }
+            i++
+        }
+        return -1
+    }
+
+    private fun readIdAttribute(text: CharSequence, tagStart: Int, tagEnd: Int): String? {
+        var i = tagStart + 1
+        while (i < tagEnd && !text[i].isWhitespace() && text[i] != '/' && text[i] != '>') i++
+        while (i < tagEnd) {
+            while (i < tagEnd && (text[i].isWhitespace() || text[i] == '/')) i++
+            if (i >= tagEnd || text[i] == '>') break
+            val nameStart = i
+            while (i < tagEnd && text[i] != '=' && !text[i].isWhitespace() && text[i] != '/' && text[i] != '>') i++
+            val name = text.subSequence(nameStart, i).toString()
+            while (i < tagEnd && text[i].isWhitespace()) i++
+            if (i >= tagEnd || text[i] != '=') continue
+            i++
+            while (i < tagEnd && text[i].isWhitespace()) i++
+            if (i >= tagEnd) break
+            val quote = text[i]
+            val value: String
+            if (quote == '"' || quote == '\'') {
+                i++
+                val vs = i
+                while (i < tagEnd && text[i] != quote) i++
+                value = text.subSequence(vs, i).toString()
+                if (i < tagEnd) i++
+            } else {
+                val vs = i
+                while (i < tagEnd && !text[i].isWhitespace() && text[i] != '/' && text[i] != '>') i++
+                value = text.subSequence(vs, i).toString()
+            }
+            val local = name.substringAfter(':')
+            if (local == "id") return value
         }
         return null
     }
