@@ -697,6 +697,7 @@
     // Only write XML back after a real user edit. Import / post-import repair
     // must not autosave a cleaned model over fixtures (dangling refs, edge DI).
     var userDirty = false;
+    var userEditedSinceLoad = false;
     var loadGen = 0;
     function clearPersistTimer() {
       if (persistTimer) { window.clearTimeout(persistTimer); persistTimer = null; }
@@ -768,6 +769,7 @@
     function persistFeelHistoryNow() {
       var restore = flushFeelEditorDebounce();
       userDirty = true;
+      userEditedSinceLoad = true;
       clearPersistTimer();
       flushPersist();
       if (restore) {
@@ -853,6 +855,7 @@
         if (!stack || !stack.canUndo || !stack.canUndo()) return;
       } catch (e) { return; }
       userDirty = true;
+      userEditedSinceLoad = true;
       persist();
     });
     function isEditableTarget(el) {
@@ -875,6 +878,7 @@
     }
     function markDirtyAndPersist() {
       userDirty = true;
+      userEditedSinceLoad = true;
       persist();
     }
     // Persist after undo/redo even when the stack is empty afterward — otherwise
@@ -1040,6 +1044,17 @@
       var redo = isY || (isZ && e.shiftKey);
       if (redo) diagramRedo(); else diagramUndo();
     }, true);
+    (function setupCanvasClickBlur() {
+      var canvasEl = document.getElementById("canvas");
+      if (!canvasEl) return;
+      canvasEl.addEventListener("mousedown", function (e) {
+        if (e.target && e.target.closest && e.target.closest(".djs-direct-editing-parent")) return;
+        var active = document.activeElement;
+        if (active && active !== document.body && !canvasEl.contains(active) && typeof active.blur === "function") {
+          try { active.blur(); } catch (err) {}
+        }
+      }, true);
+    })();
     function fit() { try { modeler.get("canvas").zoom("fit-viewport", "auto"); } catch (e) {} }
     window.__fit = fit;
     var lastUserTheme = { dark: false, hc: false };
@@ -1259,12 +1274,16 @@
     })();
     if (window.ResizeObserver) { new ResizeObserver(function () { try { modeler.get("canvas").resized(); } catch (e) {} }).observe(document.getElementById("canvas")); }
     window.__resized = function () { try { modeler.get("canvas").resized(); } catch (e) {} };
+    function normalizeEol(s) {
+      return typeof s === "string" ? s.replace(/\r\n/g, "\n").replace(/\r/g, "\n") : s;
+    }
     window.__loadXml = async function (xml, force) {
       if (xml == null) return;
-      if (!force && lastAppliedXml !== null && xml === lastAppliedXml) return;
+      if (!force && lastAppliedXml !== null && normalizeEol(xml) === normalizeEol(lastAppliedXml)) return;
       var gen = ++loadGen;
       applying = true;
       userDirty = false;
+      userEditedSinceLoad = false;
       clearPersistTimer();
       var canvas = modeler.get("canvas"); var previous = null;
       try { var vb = canvas.viewbox(); if (vb && vb.width && vb.height) previous = { x: vb.x, y: vb.y, width: vb.width, height: vb.height }; } catch (e) {}
@@ -1273,6 +1292,7 @@
       finally {
         applying = false;
         userDirty = false;
+        userEditedSinceLoad = false;
         clearPersistTimer();
         // Drop import / repair commands so they cannot flush a cleaned model to disk.
         clearCommandStackQuiet();
@@ -1283,13 +1303,13 @@
             selectElement(p.id, { fallback: p.fallback });
           }
           // Do not wipe a user edit that landed before this tick.
-          if (userDirty || gen !== loadGen) return;
+          if (gen !== loadGen || userDirty || userEditedSinceLoad) return;
           clearPersistTimer();
           clearCommandStackQuiet();
         }, 0);
         window.setTimeout(function () {
           // Fast edits right after open must keep their stack + dirty bit.
-          if (gen !== loadGen || userDirty) return;
+          if (gen !== loadGen || userDirty || userEditedSinceLoad) return;
           clearPersistTimer();
           clearCommandStackQuiet();
         }, 300);

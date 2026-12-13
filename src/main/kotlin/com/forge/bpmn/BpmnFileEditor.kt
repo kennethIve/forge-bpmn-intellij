@@ -4,6 +4,13 @@ import com.intellij.ide.ui.LafManager
 import com.intellij.ide.ui.LafManagerListener
 import com.intellij.codeHighlighting.BackgroundEditorHighlighter
 import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
+import com.intellij.openapi.actionSystem.ActionManager
+import com.intellij.openapi.actionSystem.ActionUpdateThread
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.CustomShortcutSet
+import com.intellij.openapi.actionSystem.IdeActions
+import com.intellij.openapi.actionSystem.KeyboardShortcut
+import com.intellij.openapi.actionSystem.Shortcut
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.WriteAction
 import com.intellij.openapi.command.CommandProcessor
@@ -19,10 +26,12 @@ import com.intellij.openapi.fileEditor.FileEditorManagerEvent
 import com.intellij.openapi.fileEditor.FileEditorManagerListener
 import com.intellij.openapi.fileEditor.FileEditorWithTextEditors
 import com.intellij.openapi.fileEditor.TextEditor
+import com.intellij.openapi.project.DumbAwareAction
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Computable
 import com.intellij.psi.PsiManager
 import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.util.SystemInfo
 import com.intellij.openapi.util.UserDataHolderBase
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.ui.JBColor
@@ -45,15 +54,19 @@ import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.StringSelection
 import java.awt.Color
 import java.awt.Component
+import java.awt.KeyboardFocusManager
 import java.awt.MouseInfo
 import java.awt.Point
 import java.awt.event.ComponentAdapter
 import java.awt.event.ComponentEvent
+import java.awt.event.InputEvent
+import java.awt.event.KeyEvent
 import java.beans.PropertyChangeListener
 import java.lang.reflect.Proxy
 import javax.swing.JComponent
 import javax.swing.JLabel
 import javax.swing.JPanel
+import javax.swing.KeyStroke
 import javax.swing.SwingConstants
 import javax.swing.SwingUtilities
 import kotlin.math.abs
@@ -81,6 +94,7 @@ class BpmnFileEditor(
     private var askingReload = false
     private var expectExternalChange = false
     private var ignoreExternalUntilMs = 0L
+    private val undoShortcutTargets = LinkedHashSet<JComponent>()
     private val themeConnection = project.messageBus.connect()
     private val documentListener = object : DocumentListener {
         override fun documentChanged(event: DocumentEvent) {
@@ -206,6 +220,7 @@ class BpmnFileEditor(
                         applyTheme()
                         pushXml()
                         attachCanvasZoom(b)
+                        registerUndoRedoShortcuts(b)
                         flushPendingSelect()
                     }
                 }
@@ -217,18 +232,20 @@ class BpmnFileEditor(
                     isKeyboardShortcut: BoolRef?,
                 ): Boolean {
                     if (browser == null || event == null) return false
-                    if (event.type != CefKeyboardHandler.CefKeyEvent.EventType.KEYEVENT_KEYDOWN) return false
+                    val isRawKeyDown = event.type == CefKeyboardHandler.CefKeyEvent.EventType.KEYEVENT_RAWKEYDOWN
+                    val isKeyDown = event.type == CefKeyboardHandler.CefKeyEvent.EventType.KEYEVENT_KEYDOWN
+                    if (!isRawKeyDown && !isKeyDown) return false
                     val control = (event.modifiers and EventFlags.EVENTFLAG_CONTROL_DOWN) != 0
                     val meta = (event.modifiers and EventFlags.EVENTFLAG_COMMAND_DOWN) != 0
                     val shift = (event.modifiers and EventFlags.EVENTFLAG_SHIFT_DOWN) != 0
                     val alt = (event.modifiers and EventFlags.EVENTFLAG_ALT_DOWN) != 0
                     if (alt || !(control || meta)) return false
                     val code = event.windows_key_code
-                    val isZ = code == 'Z'.code || code == 'z'.code
-                    val isY = code == 'Y'.code || code == 'y'.code
-                    val isC = code == 'C'.code || code == 'c'.code
-                    val isV = code == 'V'.code || code == 'v'.code
-                    val isX = code == 'X'.code || code == 'x'.code
+                    val isZ = matchesCefKey(event, 'Z')
+                    val isY = matchesCefKey(event, 'Y')
+                    val isC = isKeyDown && (code == 'C'.code || code == 'c'.code)
+                    val isV = isKeyDown && (code == 'V'.code || code == 'v'.code)
+                    val isX = isKeyDown && (code == 'X'.code || code == 'x'.code)
                     if (!isZ && !isY && !isC && !isV && !isX) return false
                     // Let CEF/browser handle text undo/copy/paste/cut in FEEL, Name, etc.
                     if (event.focus_on_editable_field) return false
@@ -242,8 +259,7 @@ class BpmnFileEditor(
                                 isX -> "window.__diagramCut && window.__diagramCut();"
                                 else -> {
                                     val redo = isY || (isZ && shift)
-                                    if (redo) "window.__diagramRedo && window.__diagramRedo();"
-                                    else "window.__diagramUndo && window.__diagramUndo();"
+                                    "window.__handleDiagramUndoKey && window.__handleDiagramUndoKey($redo);"
                                 }
                             }
                             browser.executeJavaScript(call, browser.url, 0)
@@ -252,10 +268,29 @@ class BpmnFileEditor(
                     isKeyboardShortcut?.set(true)
                     return true
                 }
+
+                override fun onKeyEvent(
+                    browser: CefBrowser?,
+                    event: CefKeyboardHandler.CefKeyEvent?,
+                ): Boolean {
+                    if (!SystemInfo.isMac || browser == null || event == null) return false
+                    if (event.type != CefKeyboardHandler.CefKeyEvent.EventType.KEYEVENT_RAWKEYDOWN &&
+                        event.type != CefKeyboardHandler.CefKeyEvent.EventType.KEYEVENT_KEYDOWN) return false
+                    if (!event.focus_on_editable_field) return false
+                    val meta = (event.modifiers and EventFlags.EVENTFLAG_COMMAND_DOWN) != 0
+                    val alt = (event.modifiers and EventFlags.EVENTFLAG_ALT_DOWN) != 0
+                    val ctrl = (event.modifiers and EventFlags.EVENTFLAG_CONTROL_DOWN) != 0
+                    if (!meta || alt || ctrl || !matchesCefKey(event, 'Z')) return false
+                    val shift = (event.modifiers and EventFlags.EVENTFLAG_SHIFT_DOWN) != 0
+                    val frame = browser.focusedFrame ?: return false
+                    if (shift) frame.redo() else frame.undo()
+                    return true
+                }
             }, b.cefBrowser)
             FileDocumentManager.getInstance().getDocument(file)?.addDocumentListener(documentListener, this)
             b.loadURL(BpmnAssets.root.resolve("index.html").toUri().toString())
             panel.add(b.component, BorderLayout.CENTER)
+            registerUndoRedoShortcuts(b)
             panel.addComponentListener(object : ComponentAdapter() {
                 override fun componentResized(e: ComponentEvent) {
                     if (loaded) SwingUtilities.invokeLater { notifyResized() }
@@ -623,8 +658,14 @@ class BpmnFileEditor(
 
     private fun pushXml(force: Boolean = false) {
         val b = browser ?: return
-        if (!loaded) return
-        val xml = String(file.contentsToByteArray(), Charsets.UTF_8)
+        if (!loaded || !file.isValid) return
+        val xml = if (force) {
+            String(file.contentsToByteArray(), Charsets.UTF_8)
+        } else {
+            ApplicationManager.getApplication().runReadAction(Computable {
+                FileDocumentManager.getInstance().getDocument(file)?.text
+            }) ?: String(file.contentsToByteArray(), Charsets.UTF_8)
+        }
         val call = if (force) {
             "window.__loadXml && window.__loadXml(" + jsString(xml) + ", true);"
         } else {
@@ -758,5 +799,90 @@ class BpmnFileEditor(
         } catch (_: Throwable) {
             Point(target.width / 2, target.height / 2)
         }
+    }
+
+    private fun registerUndoRedoShortcuts(b: JBCefBrowser) {
+        val targets = mutableListOf<JComponent>()
+        val ui = browserUi(b)
+        if (ui is JComponent && undoShortcutTargets.add(ui)) targets.add(ui)
+        if (undoShortcutTargets.add(panel)) targets.add(panel)
+        if (targets.isEmpty()) return
+
+        val undoShortcuts = buildUndoShortcutSet()
+        val redoShortcuts = buildRedoShortcutSet()
+        val undoAction = object : DumbAwareAction() {
+            override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+            override fun update(e: AnActionEvent) {
+                e.presentation.isEnabled = loaded && browser != null
+            }
+            override fun actionPerformed(e: AnActionEvent) {
+                dispatchDiagramUndoRedo(b, redo = false, inputEvent = e.inputEvent)
+            }
+        }
+        val redoAction = object : DumbAwareAction() {
+            override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+            override fun update(e: AnActionEvent) {
+                e.presentation.isEnabled = loaded && browser != null
+            }
+            override fun actionPerformed(e: AnActionEvent) {
+                dispatchDiagramUndoRedo(b, redo = true, inputEvent = e.inputEvent)
+            }
+        }
+        for (target in targets) {
+            undoAction.registerCustomShortcutSet(undoShortcuts, target, this)
+            redoAction.registerCustomShortcutSet(redoShortcuts, target, this)
+        }
+    }
+
+    private fun buildUndoShortcutSet(): CustomShortcutSet {
+        val shortcuts = LinkedHashSet<Shortcut>()
+        ActionManager.getInstance()?.getAction(IdeActions.ACTION_UNDO)?.shortcutSet?.shortcuts?.forEach {
+            shortcuts.add(it)
+        }
+        shortcuts.add(KeyboardShortcut(KeyStroke.getKeyStroke(KeyEvent.VK_Z, InputEvent.CTRL_DOWN_MASK), null))
+        shortcuts.add(KeyboardShortcut(KeyStroke.getKeyStroke(KeyEvent.VK_Z, InputEvent.META_DOWN_MASK), null))
+        return CustomShortcutSet(*shortcuts.toTypedArray())
+    }
+
+    private fun buildRedoShortcutSet(): CustomShortcutSet {
+        val shortcuts = LinkedHashSet<Shortcut>()
+        ActionManager.getInstance()?.getAction(IdeActions.ACTION_REDO)?.shortcutSet?.shortcuts?.forEach {
+            shortcuts.add(it)
+        }
+        shortcuts.add(KeyboardShortcut(KeyStroke.getKeyStroke(KeyEvent.VK_Y, InputEvent.CTRL_DOWN_MASK), null))
+        shortcuts.add(KeyboardShortcut(KeyStroke.getKeyStroke(KeyEvent.VK_Z, InputEvent.CTRL_DOWN_MASK or InputEvent.SHIFT_DOWN_MASK), null))
+        shortcuts.add(KeyboardShortcut(KeyStroke.getKeyStroke(KeyEvent.VK_Z, InputEvent.META_DOWN_MASK or InputEvent.SHIFT_DOWN_MASK), null))
+        return CustomShortcutSet(*shortcuts.toTypedArray())
+    }
+
+    private fun isBrowserUndoRedoKeyEvent(e: KeyEvent): Boolean {
+        val ctrlOrMeta = e.isControlDown || e.isMetaDown
+        if (!ctrlOrMeta || e.isAltDown) return false
+        return e.keyCode == KeyEvent.VK_Z || e.keyCode == KeyEvent.VK_Y
+    }
+
+    private fun dispatchDiagramUndoRedo(b: JBCefBrowser, redo: Boolean, inputEvent: InputEvent?) {
+        if (!loaded) return
+        val ui = browserUi(b)
+        val focusOwner = KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner
+        // In OSR mode, forward the original KeyEvent (preserving Windows rawCode/scancode) to CEF
+        // so Chromium's live focus_on_editable_field routes FEEL/Name/direct-edit to native/CM undo
+        // and canvas focus to onPreKeyEvent -> __handleDiagramUndoKey.
+        if (b.isOffScreenRendering && inputEvent is KeyEvent && isBrowserUndoRedoKeyEvent(inputEvent) && focusOwner === ui) {
+            b.cefBrowser.sendKeyEvent(inputEvent)
+            return
+        }
+        b.cefBrowser.executeJavaScript(
+            "window.__handleDiagramUndoKey && window.__handleDiagramUndoKey($redo);",
+            b.cefBrowser.url,
+            0,
+        )
+    }
+
+    private fun matchesCefKey(event: CefKeyboardHandler.CefKeyEvent, upper: Char): Boolean {
+        val lower = upper.lowercaseChar()
+        val code = event.windows_key_code
+        if (code == upper.code || code == lower.code) return true
+        return code == 0 && event.unmodified_character.lowercaseChar() == lower
     }
 }
