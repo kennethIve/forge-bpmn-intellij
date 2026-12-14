@@ -20,9 +20,12 @@ import java.awt.AWTEvent
 import java.awt.KeyboardFocusManager
 import java.awt.Toolkit
 import java.awt.event.AWTEventListener
+import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
+import javax.swing.JTree
 import javax.swing.SwingUtilities
 import javax.swing.event.TreeSelectionListener
+import javax.swing.tree.TreePath
 
 /**
  * Problems File-tab rows only navigate on double-click / F4 unless Autoscroll to Source
@@ -125,45 +128,80 @@ object BpmnProblemsSelectionHook {
 
         // Mark user clicks before focus moves to the tree (selection often fires while
         // focus is still on the XML editor after a prior navigate).
-        val gestureUntilMs = longArrayOf(0L)
+        var gestureSeq = 0L
+        var handledGestureSeq = 0L
+        var gestureUntilMs = 0L
+        var lastHandledKey: String? = null
+
+        fun selectNode(node: ProblemNode, force: Boolean) {
+            val file = node.file
+            if (!"bpmn".equals(file.extension, ignoreCase = true)) return
+            val elementId = resolveElementId(project, node) ?: return
+            val key = "${file.path}#$elementId"
+            // Same lead re-fired by refresh while focus stays in the tree: skip.
+            // Explicit click or different id (A→B) always navigates; openXmlAtElementId forces caret.
+            if (!force && key == lastHandledKey) return
+            lastHandledKey = key
+            BpmnDiagramNavigator.select(project, file, elementId)
+        }
+
         val awtListener = AWTEventListener { event ->
             if (event !is MouseEvent || event.id != MouseEvent.MOUSE_PRESSED) return@AWTEventListener
+            if (!SwingUtilities.isLeftMouseButton(event) || event.isPopupTrigger) return@AWTEventListener
+            if (event.clickCount != 1) return@AWTEventListener
+            if (event.isControlDown || event.isMetaDown || event.isShiftDown || event.isAltDown) return@AWTEventListener
             val src = event.component ?: return@AWTEventListener
             if (SwingUtilities.isDescendingFrom(src, tree)) {
-                gestureUntilMs[0] = System.currentTimeMillis() + USER_GESTURE_MS
+                gestureSeq++
+                gestureUntilMs = System.currentTimeMillis() + USER_GESTURE_MS
             }
         }
         Toolkit.getDefaultToolkit().addAWTEventListener(awtListener, AWTEvent.MOUSE_EVENT_MASK)
         tree.putClientProperty(TREE_AWT_PROP, awtListener)
-
-        var lastHandledKey: String? = null
 
         val listener = TreeSelectionListener { ev ->
             if (project.isDisposed) return@TreeSelectionListener
 
             val focus = KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner
             val focusInTree = focus != null && SwingUtilities.isDescendingFrom(focus, tree)
-            val userGesture = System.currentTimeMillis() <= gestureUntilMs[0]
+            val userGesture = System.currentTimeMillis() <= gestureUntilMs && handledGestureSeq != gestureSeq
             // User click (even with focus still on XML) or keyboard nav while tree focused.
             // Daemon tree rebuilds that reselect a node are ignored.
             if (!userGesture && !focusInTree) return@TreeSelectionListener
+            if (userGesture) {
+                handledGestureSeq = gestureSeq
+            }
 
             val path = ev?.newLeadSelectionPath ?: tree.selectionPath ?: return@TreeSelectionListener
             val node = path.lastPathComponent as? ProblemNode ?: return@TreeSelectionListener
-            val file = node.file
-            if (!"bpmn".equals(file.extension, ignoreCase = true)) return@TreeSelectionListener
-
-            val elementId = resolveElementId(project, node) ?: return@TreeSelectionListener
-            val key = "${file.path}#$elementId"
-            // Same lead re-fired by refresh while focus stays in the tree: skip.
-            // Different id (A→B) always navigates; openXmlAtElementId forces caret.
-            if (!userGesture && key == lastHandledKey) return@TreeSelectionListener
-            lastHandledKey = key
-
-            BpmnDiagramNavigator.select(project, file, elementId)
+            selectNode(node, force = userGesture)
+        }
+        val mouseListener = object : MouseAdapter() {
+            override fun mousePressed(e: MouseEvent) {
+                if (project.isDisposed) return
+                if (!SwingUtilities.isLeftMouseButton(e) || e.isPopupTrigger) return
+                if (e.clickCount != 1) return
+                if (e.isControlDown || e.isMetaDown || e.isShiftDown || e.isAltDown) return
+                if (handledGestureSeq == gestureSeq) return
+                val path = pathAtRow(tree, e.x, e.y) ?: return
+                if (!tree.isPathSelected(path)) return
+                val node = path.lastPathComponent as? ProblemNode ?: return
+                handledGestureSeq = gestureSeq
+                selectNode(node, force = true)
+            }
         }
         tree.putClientProperty(TREE_LISTENER_PROP, listener)
         tree.addTreeSelectionListener(listener)
+        tree.addMouseListener(mouseListener)
+    }
+
+    private fun pathAtRow(tree: JTree, x: Int, y: Int): TreePath? {
+        tree.getPathForLocation(x, y)?.let { return it }
+        val row = tree.getClosestRowForLocation(x, y)
+        if (row < 0) return null
+        val bounds = tree.getRowBounds(row) ?: return null
+        if (y < bounds.y || y >= bounds.y + bounds.height) return null
+        return tree.getPathForRow(row)
     }
 
     private fun resolveElementId(project: Project, node: ProblemNode): String? {
