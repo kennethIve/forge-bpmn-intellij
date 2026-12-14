@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.5.0]
+
+- Problems: clicking a row selects the matching diagram element on IntelliJ 2026.3, including after an unsaved edit shifts line numbers
+- Problems: clicking the already selected row again reselects that element after the canvas selection was cleared
+- Diagram Ctrl+Z / Ctrl+Y (and Cmd): undo and redo go to the bpmn-js command stack while focus is on the canvas
+- File changed on disk: show the reload dialog from a write-safe context, so an external edit no longer logs a Write-unsafe error
+
+
+- Export SVG / PNG: one Export button in the Token Simulation toolbar band, menu “Export as SVG…” / “Export as PNG…”; default filename from the diagram; always render on a light canvas; crop to bounds with padding; PNG at 2x; diagram only (no palette, properties, pads, Token Sim, lint marks, or selection); cancel is silent; success is a short IDE notification; unsaved edits export the current canvas
+- Lint badge hover tooltip (including Start-event red dots) so the message is readable over the 6px mark in JCEF
+- FEEL pop-out: hide the extra `=` indicator when the expression body already starts with `=`; collapse a doubled leading `=` on write
+- Problems: suppress XML “URI is not registered” for BPMN, Zeebe, and modeler namespaces
+- Dirty “File changed on disk” dialog: ignore VFS echoes from our own save so the first Ctrl+Z after persist is not swallowed; restore canvas focus when the dialog closes
+
 ## [0.4.6.1]
 
 - IntelliJ 2026.3: optional dependency on the bundled Problems View plugin (`com.intellij.problemsView`) so Problems single-click still works after the platform extracted that plugin; if the API is missing, skip the hook instead of crashing the EDT on tool-window updates
