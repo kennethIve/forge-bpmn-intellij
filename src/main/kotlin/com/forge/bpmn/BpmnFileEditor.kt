@@ -12,6 +12,7 @@ import com.intellij.openapi.actionSystem.IdeActions
 import com.intellij.openapi.actionSystem.KeyboardShortcut
 import com.intellij.openapi.actionSystem.Shortcut
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.WriteAction
 import com.intellij.openapi.command.CommandProcessor
 import com.intellij.openapi.editor.Editor
@@ -102,7 +103,11 @@ class BpmnFileEditor(
             if (expectExternalChange) {
                 expectExternalChange = false
                 if (System.currentTimeMillis() < ignoreExternalUntilMs) return
-                SwingUtilities.invokeLater { askReloadFromDisk() }
+                ApplicationManager.getApplication().invokeLater(
+                    { askReloadFromDisk() },
+                    ModalityState.nonModal(),
+                    project.disposed,
+                )
                 return
             }
             SwingUtilities.invokeLater { pushXml() }
@@ -599,7 +604,7 @@ class BpmnFileEditor(
     }
 
     private fun askReloadFromDisk() {
-        if (!loaded || askingReload || !file.isValid) return
+        if (project.isDisposed || !loaded || askingReload || !file.isValid) return
         askingReload = true
         try {
             val choice = Messages.showDialog(
