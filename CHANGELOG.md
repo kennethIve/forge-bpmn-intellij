@@ -1,6 +1,12 @@
 # Changelog
 
-## [Unreleased]
+## [0.5.0]
+
+- Problems: clicking a row selects the matching diagram element on IntelliJ 2026.3, including after an unsaved edit shifts line numbers
+- Problems: clicking the already selected row again reselects that element after the canvas selection was cleared
+- Diagram Ctrl+Z / Ctrl+Y (and Cmd): undo and redo go to the bpmn-js command stack while focus is on the canvas
+- File changed on disk: show the reload dialog from a write-safe context, so an external edit no longer logs a Write-unsafe error
+
 
 - Export SVG / PNG: one Export button in the Token Simulation toolbar band, menu “Export as SVG…” / “Export as PNG…”; default filename from the diagram; always render on a light canvas; crop to bounds with padding; PNG at 2x; diagram only (no palette, properties, pads, Token Sim, lint marks, or selection); cancel is silent; success is a short IDE notification; unsaved edits export the current canvas
 - Lint badge hover tooltip (including Start-event red dots) so the message is readable over the 6px mark in JCEF
